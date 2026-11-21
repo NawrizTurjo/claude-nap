@@ -35,6 +35,11 @@ same task automatically after the reset, with no manual check-ins.
   a running command or file write is never cut off.
 - Also guards **subagent-heavy sessions**: it polls more often as usage rises, stops early
   when the burn rate predicts a crossing, and blocks new subagent fan-out from 90%.
+- **Pace naps:** when you burn through the 5-hour window much faster than an even spend, it
+  pauses for 30–50 minutes (under an hour, so the prompt cache survives) and resumes on its own.
+  See [Pacing and the weekly limit](#pacing-and-the-weekly-limit).
+- **Weekly guard:** pauses at 85% of the weekly limit (configurable) until the weekly reset.
+- Optional **ntfy** phone notifications for every pause, nap and resume.
 - After the reset, a background waiter **confirms the reset with fresh data** before it wakes
   the session. A timer alone is never trusted.
 - Built on hooks and background commands. The full pause → wait → resume cycle has been run for real
@@ -285,6 +290,36 @@ git-ignored and takes precedence, for example `{ "StopThresholdPercent": 95 }`.
 | `PreNotifyMinutes` | `5` | Notification this long before the expected reset. |
 | `MaxWaitHours` | `8` | The waiter gives up after this long. |
 | `Notifications` | `true` | Windows toast notifications. |
+| `WeeklyStopPercent` | `85` | Pause until the weekly reset at this weekly usage. `0` turns the weekly guard off. |
+| `PaceEnabled` | `true` | Take pace naps (see below). |
+| `PaceTargetPercent` | `95` | The even-spend line: this much usage spread evenly over 5 hours. |
+| `PaceAheadPercent` | `15` | Nap when usage is this many points above the line (and still burning fast). |
+| `PaceNapMinMinutes` / `PaceNapMaxMinutes` | `30` / `50` | Nap length bounds. Keep the maximum under 60 so the 1-hour prompt cache survives. |
+| `PaceMinWorkMinutes` | `20` | Minimum work time between two naps. |
+| `PaceMinMinutesToReset` | `60` | No naps this close to the reset. |
+| `PaceRateWindowMinutes` | `20` | Burn rate is measured over this span. |
+| `NtfyTopic` / `NtfyServer` | `""` / `https://ntfy.sh` | Phone notifications through ntfy. Put the topic in `config.local.json`. |
+
+## Pacing and the weekly limit
+
+Some users report that burning the whole 5-hour window in one or two hours costs more of the
+weekly limit than spreading the same work out. That isn't documented, and claude-nap doesn't
+assume it. It does two things instead:
+
+1. **Pace naps.** Picture a line from 0% at the start of the window to 95% at the reset. When
+   usage is 15+ points above that line *and* the last 20 minutes burned faster than the rest of
+   the window can sustain, the gate pauses. The nap lasts until usage is only half that margin
+   above the line: 15 points ahead → 30 min, 20 → 40 min, 23 or more → 50 min. When the nap
+   ends, the waiter checks once that no hard limit was hit and resumes. Example: 50% used 45 min
+   into the window, burning about 1%/min → a 50-minute nap.
+2. **Measurement.** Every probe also records weekly usage in `state\usage-log.jsonl`.
+   `Show-PaceStats.ps1` prints, per 5-hour window, how many weekly points each 5-hour point cost,
+   and compares fast windows (≥ 40%/h) with slow ones. If the two ratios match, pacing only
+   spreads work out and you can set `PaceEnabled` to `false`.
+
+```powershell
+pwsh -File .\Show-PaceStats.ps1
+```
 
 ## Uninstall
 
@@ -307,7 +342,7 @@ Remove-Item <path-to>\claude-nap -Recurse -Force   # optional: delete the files
   it. If you close VS Code or the terminal, resume by hand with the checkpoint file.
 - **Permission prompts** still apply after resume. Claude can stop on one while you're away.
 - **Hook overhead:** about 0.8 s per tool call (`pwsh` startup + cached check); about 5 s on the calls that run a probe.
-- The weekly limit isn't handled. The tool targets the 5-hour window.
+- The weekly guard needs the `seven_day` window in `rate_limit_event` (Claude Code 2.1.234+). Without it, only the 5-hour logic runs.
 
 ## Development
 

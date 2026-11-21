@@ -39,6 +39,17 @@ $script:Defaults = [ordered]@{
     PreNotifyMinutes          = 5
     MaxWaitHours              = 8
     Notifications             = $true
+    WeeklyStopPercent         = 85
+    PaceEnabled               = $true
+    PaceTargetPercent         = 95
+    PaceAheadPercent          = 15
+    PaceNapMinMinutes         = 30
+    PaceNapMaxMinutes         = 50
+    PaceMinWorkMinutes        = 20
+    PaceMinMinutesToReset     = 60
+    PaceRateWindowMinutes     = 20
+    NtfyTopic                 = ''
+    NtfyServer                = 'https://ntfy.sh'
 }
 
 #region config, paths, logging
@@ -77,8 +88,23 @@ function Write-CumJsonAtomic([string]$Path, $Object) {
     Move-Item $tmp $Path -Force
 }
 
+function Send-CumNtfy([string]$Title, [string]$Body, $Config) {
+    if (-not $Config.NtfyTopic -or $env:CUM_NO_TOAST) { return }
+    try {
+        $curl = Get-Command curl -CommandType Application -ErrorAction Stop | Select-Object -First 1
+        $psi = [System.Diagnostics.ProcessStartInfo]::new($curl.Source)
+        foreach ($a in @('-s', '-m', '15', '-H', "Title: claude-nap: $Title", '-d', $Body,
+                         "$($Config.NtfyServer.TrimEnd('/'))/$($Config.NtfyTopic)")) { $psi.ArgumentList.Add($a) }
+        $psi.UseShellExecute = $false
+        $psi.CreateNoWindow  = $true
+        $psi.RedirectStandardOutput = $true
+        $null = [System.Diagnostics.Process]::Start($psi)   # fire and forget: a hook must stay fast
+    } catch { Write-CumLog "ntfy failed: $($_.Exception.Message)" }
+}
+
 function Send-CumNotification([string]$Title, [string]$Body, $Config) {
     Write-CumLog "NOTIFY $Title - $Body"
+    Send-CumNtfy $Title $Body $Config
     if (-not $Config.Notifications -or $env:CUM_NO_TOAST) { return }
     try {
         if ($IsMacOS) {
@@ -178,6 +204,8 @@ function ConvertFrom-CumProbeOutput {
         ProbedAt      = $ProbedAt
         UsedFraction  = $null
         ResetsAtUnix  = $null
+        WeeklyFraction     = $null
+        WeeklyResetsAtUnix = $null
         LimitStatus   = $null
         Overage       = $null
         ApiKeySource  = $null
@@ -204,6 +232,12 @@ function ConvertFrom-CumProbeOutput {
         $reading.ParseProblems.Add('five_hour window has no utilization field')
     } else {
         $reading.ParseProblems.Add('rate_limit_event has no five_hour window')
+    }
+    # The weekly window is optional: without it the 5-hour logic still works.
+    $week = $info.unifiedWindows.seven_day
+    if ($week) {
+        $reading.WeeklyFraction     = $week.utilization
+        $reading.WeeklyResetsAtUnix = $week.resetsAt
     }
     [pscustomobject]$reading
 }
@@ -243,10 +277,26 @@ function Resolve-CumUsage {
         $problems.Add("data is $([int]$age)s old (max $($Config.MaxDataAgeSeconds)s)")
     } elseif ($age -lt -60) { $problems.Add('probe timestamp is in the future') }
 
+    # Weekly numbers are advisory: a missing or odd seven_day window never makes the reading UNKNOWN.
+    $weekly = $null; $weeklyReset = $null
+    $wf = $Reading.WeeklyFraction
+    if ($null -ne $wf -and $wf -is [ValueType] -and [double]$wf -ge 0 -and [double]$wf -le 1.5) {
+        $weekly = [math]::Round([double]$wf * 100, 1)
+    }
+    $wr = $Reading.WeeklyResetsAtUnix
+    if ($null -ne $wr -and $wr -is [ValueType]) {
+        $t = [datetimeoffset]::FromUnixTimeSeconds([long]$wr).ToLocalTime()
+        if ($t -gt $Now) { $weeklyReset = $t }
+    }
+    if (-not $weeklyReset) { $weekly = $null }   # a weekly figure without a future reset is from an expired window
+
     $status = if ($problems.Count) { 'UNKNOWN' } else { 'OK' }
-    $action = if ($status -eq 'UNKNOWN') { 'UNKNOWN' }
-              elseif ($used -ge $Config.StopThresholdPercent -or $Reading.LimitStatus -eq 'rejected') { 'STOP' }
-              else { 'CONTINUE' }
+    $stopReason = $null
+    if ($status -eq 'OK') {
+        if ($used -ge $Config.StopThresholdPercent -or $Reading.LimitStatus -eq 'rejected') { $stopReason = 'five_hour' }
+        elseif ($null -ne $weekly -and $Config.WeeklyStopPercent -and $weekly -ge $Config.WeeklyStopPercent) { $stopReason = 'weekly' }
+    }
+    $action = if ($status -eq 'UNKNOWN') { 'UNKNOWN' } elseif ($stopReason) { 'STOP' } else { 'CONTINUE' }
 
     [pscustomobject]@{
         Status           = $status
@@ -256,6 +306,11 @@ function Resolve-CumUsage {
         ResetsAtLocal    = if ($status -eq 'OK') { $resetsAt } else { $null }
         ResetsAtUnix     = if ($status -eq 'OK') { [long]$Reading.ResetsAtUnix } else { $null }
         TimeToReset      = if ($status -eq 'OK') { $resetsAt - $Now } else { $null }
+        StopReason       = $stopReason
+        WeeklyPercent    = if ($status -eq 'OK') { $weekly } else { $null }
+        WeeklyResetsAtLocal = if ($status -eq 'OK') { $weeklyReset } else { $null }
+        WeeklyResetsAtUnix  = if ($status -eq 'OK' -and $weeklyReset) { [long]$Reading.WeeklyResetsAtUnix } else { $null }
+        WeeklyStopPercent   = $Config.WeeklyStopPercent
         ThresholdPercent = $Config.StopThresholdPercent
         LimitStatus      = $Reading.LimitStatus
         Source           = $Reading.Source
@@ -271,7 +326,7 @@ function Resolve-CumUsage {
 function Save-CumReading {
     param($Reading)
     $Reading | Select-Object Source, @{n='ProbedAt';e={$_.ProbedAt.ToString('o')}}, UsedFraction, ResetsAtUnix,
-        LimitStatus, Overage, ApiKeySource, ParseProblems |
+        WeeklyFraction, WeeklyResetsAtUnix, LimitStatus, Overage, ApiKeySource, ParseProblems |
         ForEach-Object { Write-CumJsonAtomic (Get-CumPath 'last-reading.json') $_ }
 }
 
@@ -288,26 +343,40 @@ function Add-CumHistory {
     param($Usage)
     if ($Usage.Status -ne 'OK') { return }
     $path = Get-CumPath 'history.jsonl'
-    $line = @{ t = $Usage.CheckedAt.ToString('o'); used = $Usage.UsedPercent; resets = $Usage.ResetsAtUnix } | ConvertTo-Json -Compress
-    $keep = @(if (Test-Path $path) { Get-Content $path | Select-Object -Last 49 }) + $line
+    $line = [ordered]@{ t = $Usage.CheckedAt.ToString('o'); used = $Usage.UsedPercent; resets = $Usage.ResetsAtUnix
+                        week = $Usage.WeeklyPercent; wresets = $Usage.WeeklyResetsAtUnix } | ConvertTo-Json -Compress
+    $keep = @(if (Test-Path $path) { Get-Content $path | Select-Object -Last 99 }) + $line
     Set-Content "$path.$PID.tmp" $keep
     Move-Item "$path.$PID.tmp" $path -Force
+    # Long-term log for Show-PaceStats.ps1 (weekly cost per 5-hour window).
+    try { Add-Content (Get-CumPath 'usage-log.jsonl') $line } catch {}
 }
 
-function Read-CumHistory {
-    $path = Get-CumPath 'history.jsonl'
+function ConvertFrom-CumHistoryLine([string]$Line) {
+    try {
+        $h = $Line | ConvertFrom-Json
+        [pscustomobject]@{
+            T = [datetimeoffset]::Parse($h.t); Used = [double]$h.used; Resets = [long]$h.resets
+            Week = if ($null -ne $h.week) { [double]$h.week } else { $null }
+            WeekResets = if ($null -ne $h.wresets) { [long]$h.wresets } else { $null }
+        }
+    } catch {}
+}
+
+function Read-CumHistory([string]$Name = 'history.jsonl') {
+    $path = Get-CumPath $Name
     if (-not (Test-Path $path)) { return @() }
-    @(Get-Content $path | ForEach-Object {
-        try { $h = $_ | ConvertFrom-Json; [pscustomobject]@{ T = [datetimeoffset]::Parse($h.t); Used = [double]$h.used; Resets = [long]$h.resets } } catch {}
-    })
+    @(Get-Content $path | ForEach-Object { ConvertFrom-CumHistoryLine $_ })
 }
 
-# Percent per second over the last 10 minutes of the current window; 0 when unknown.
+# Percent per second over the WindowSeconds before the newest reading of the current
+# window; 0 when unknown or when the newest reading is itself older than WindowSeconds.
 function Get-CumBurnRate {
-    param([object[]]$History, [datetimeoffset]$Now = [datetimeoffset]::Now)
+    param([object[]]$History, [datetimeoffset]$Now = [datetimeoffset]::Now, [int]$WindowSeconds = 600)
     if ($History.Count -lt 2) { return 0.0 }
     $last = $History[-1]
-    $win = @($History | Where-Object { $_.Resets -eq $last.Resets -and ($Now - $_.T).TotalSeconds -le 600 })
+    if (($Now - $last.T).TotalSeconds -gt $WindowSeconds) { return 0.0 }
+    $win = @($History | Where-Object { $_.Resets -eq $last.Resets -and ($last.T - $_.T).TotalSeconds -le $WindowSeconds })
     if ($win.Count -lt 2) { return 0.0 }
     $dt = ($win[-1].T - $win[0].T).TotalSeconds
     if ($dt -lt 5) { return 0.0 }
@@ -337,13 +406,61 @@ function Read-CumPause {
     try { Get-Content $path -Raw | ConvertFrom-Json } catch { $null }
 }
 
-function Set-CumPause($Usage, [string]$Reason, [long]$ResetsAtUnix = $Usage.ResetsAtUnix) {
-    Write-CumJsonAtomic (Get-CumPath 'pause.json') ([ordered]@{
+# Kind: 'reset' (wait for the 5-hour reset), 'weekly' (wait for the weekly reset) or
+# 'pace' (a short nap that ends at ResumeAtUnix, no reset needed).
+function Set-CumPause($Usage, [string]$Reason, [long]$ResetsAtUnix = $Usage.ResetsAtUnix, [string]$Kind = 'reset', [long]$ResumeAtUnix = 0) {
+    $p = [ordered]@{
         Since = [datetimeoffset]::Now.ToString('o'); UsedPercent = $Usage.UsedPercent
-        ResetsAtUnix = $ResetsAtUnix; Reason = $Reason })
+        ResetsAtUnix = $ResetsAtUnix; Reason = $Reason; Kind = $Kind }
+    if ($ResumeAtUnix) { $p.ResumeAtUnix = $ResumeAtUnix }
+    Write-CumJsonAtomic (Get-CumPath 'pause.json') $p
 }
 
 function Clear-CumPause { Remove-Item (Get-CumPath 'pause.json') -ErrorAction SilentlyContinue }
+
+function Get-CumPauseKind($Pause) { if ($Pause -and $Pause.Kind) { "$($Pause.Kind)" } else { 'reset' } }
+
+#endregion
+#region pacing
+
+# A pace nap ends; the next one may start only after PaceMinWorkMinutes of work.
+function Set-CumPaceNapEnded { Write-CumJsonAtomic (Get-CumPath 'pace.json') @{ LastNapEndedAt = [datetimeoffset]::Now.ToString('o') } }
+
+function Get-CumLastPaceNapEnd {
+    $path = Get-CumPath 'pace.json'
+    if (-not (Test-Path $path)) { return $null }
+    try { [datetimeoffset]::Parse((Get-Content $path -Raw | ConvertFrom-Json).LastNapEndedAt) } catch { $null }
+}
+
+# Pacing spreads the 5-hour budget over the window instead of spending it in a burst.
+# Budget line: PaceTargetPercent spread evenly over 300 minutes. Nap when usage is at least
+# PaceAheadPercent points above the line AND the recent burn rate is faster than what the
+# rest of the window can sustain. The nap lasts until usage is only half that margin ahead
+# of the line, clamped to PaceNapMin..PaceNapMaxMinutes (below 60 so the 1-hour prompt cache
+# is still warm on wake). With the defaults: 15 points ahead -> 30 min, 20 -> 40, 23+ -> 50.
+# Returns $null (no nap) or @{ Minutes; Why; AheadPoints; RatePerMinute }.
+function Get-CumPaceNap {
+    param($Usage, [object[]]$History, $Config, [datetimeoffset]$Now = [datetimeoffset]::Now, $LastNapEnd = $null)
+    if (-not $Config.PaceEnabled -or $Usage.Status -ne 'OK' -or $Usage.Action -ne 'CONTINUE' -or -not $Usage.ResetsAtLocal) { return $null }
+    $toReset = ($Usage.ResetsAtLocal - $Now).TotalMinutes
+    if ($toReset -lt $Config.PaceMinMinutesToReset) { return $null }
+    if ($LastNapEnd -and ($Now - $LastNapEnd).TotalMinutes -lt $Config.PaceMinWorkMinutes) { return $null }
+    $perMinute = $Config.PaceTargetPercent / 300.0
+    $elapsed   = [math]::Min(300.0, [math]::Max(0.0, 300.0 - $toReset))
+    $ahead     = $Usage.UsedPercent - $elapsed * $perMinute
+    if ($ahead -lt $Config.PaceAheadPercent) { return $null }
+    $rate      = (Get-CumBurnRate $History $Now ([int]($Config.PaceRateWindowMinutes * 60))) * 60
+    $sustain   = ($Config.PaceTargetPercent - $Usage.UsedPercent) / $toReset
+    if ($rate -le 0 -or $rate -le $sustain) { return $null }
+    $catchUp = ($ahead - $Config.PaceAheadPercent / 2) / $perMinute
+    $minutes = [math]::Min([double]$Config.PaceNapMaxMinutes, [math]::Max([double]$Config.PaceNapMinMinutes, $catchUp))
+    [pscustomobject]@{
+        Minutes       = [math]::Round($minutes, 2)
+        AheadPoints   = [math]::Round($ahead, 1)
+        RatePerMinute = [math]::Round($rate, 2)
+        Why           = "Pace nap: 5-hour usage is $($Usage.UsedPercent)%, $([math]::Round($ahead, 1)) points ahead of an even spend, burning $([math]::Round($rate, 2))%/min (sustainable $([math]::Round([math]::Max(0, $sustain), 2))%/min)."
+    }
+}
 
 # Nap test (Start-NapTest.ps1): a temporary, self-expiring override that lowers the stop
 # threshold and pretends the reset is a few seconds away, so the whole pause/resume cycle
@@ -468,7 +585,7 @@ function Get-CumStopInstructions {
 [claude-nap] $Why Do not start new work. Follow the claude-nap skill:
 1. Write a checkpoint to $ck : the task exactly as the user authorized it, completed items with evidence, the in-progress item and its exact state, remaining items, constraints.
 2. Start this as a BACKGROUND shell command (run_in_background): pwsh -NoProfile -File "$wait" -Checkpoint "$ck"
-3. End your turn with one line saying work is paused until the reset. The waiter's exit will wake you; then follow its output.
+3. End your turn with one line saying work is paused and until when. The waiter's exit will wake you; then follow its output.
 "@
 }
 
@@ -494,8 +611,21 @@ function Get-CumGateDecision {
 
     $pause = Read-CumPause
     if ($pause -and -not $Config.DryRun) {
-        $at = [datetimeoffset]::FromUnixTimeSeconds([long]$pause.ResetsAtUnix).ToLocalTime().ToString('HH:mm:ss zzz')
-        return & $deny (Get-CumStopInstructions $HookInput "Usage paused at $($pause.UsedPercent)% until the 5-hour reset (expected $at).")
+        $kind = Get-CumPauseKind $pause
+        if ($kind -eq 'pace' -and [datetimeoffset]::Now.ToUnixTimeSeconds() -ge [long]$pause.ResumeAtUnix) {
+            # The nap is over even if its waiter died; let work continue.
+            Clear-CumPause
+            Set-CumPaceNapEnded
+            Write-CumLog 'PACE nap over (cleared by gate)'
+        } else {
+            $fmt = { param($unix) [datetimeoffset]::FromUnixTimeSeconds([long]$unix).ToLocalTime().ToString('HH:mm:ss zzz') }
+            $msg = switch ($kind) {
+                'pace'   { "Pace nap in progress until $(& $fmt $pause.ResumeAtUnix) (5-hour usage $($pause.UsedPercent)%)." }
+                'weekly' { "Weekly usage limit guard: paused until the weekly reset (expected $(& $fmt $pause.ResetsAtUnix))." }
+                default  { "Usage paused at $($pause.UsedPercent)% until the 5-hour reset (expected $(& $fmt $pause.ResetsAtUnix))." }
+            }
+            return & $deny (Get-CumStopInstructions $HookInput $msg)
+        }
     }
 
     $g = Get-CumGateUsage $Config
@@ -503,11 +633,33 @@ function Get-CumGateDecision {
     if ($u.Status -eq 'OK') {
         $projected = [math]::Round($u.UsedPercent + $g.Rate * $g.Interval, 1)
         $why = $null
-        if ($u.Action -eq 'STOP') { $why = "5-hour usage is $($u.UsedPercent)% (threshold $($Config.StopThresholdPercent)%)." }
+        $kind = 'reset'
+        if ($u.Action -eq 'STOP' -and $u.StopReason -eq 'weekly') {
+            $why = "Weekly usage is $($u.WeeklyPercent)% (weekly stop $($Config.WeeklyStopPercent)%)."
+            $kind = 'weekly'
+        }
+        elseif ($u.Action -eq 'STOP') { $why = "5-hour usage is $($u.UsedPercent)% (threshold $($Config.StopThresholdPercent)%)." }
         elseif ($Config.PredictiveStop -and $g.Rate -gt 0 -and $projected -ge $Config.StopThresholdPercent) {
             $why = "5-hour usage is $($u.UsedPercent)% and climbing $([math]::Round($g.Rate * 60, 1))%/min; projected $projected% before the next check (threshold $($Config.StopThresholdPercent)%)."
         }
         if (-not $why) {
+            if (-not $test) {
+                $nap = Get-CumPaceNap $u (Read-CumHistory) $Config -LastNapEnd (Get-CumLastPaceNapEnd)
+                if ($nap) {
+                    $resumeAt = [datetimeoffset]::Now.AddMinutes($nap.Minutes)
+                    $until = $resumeAt.ToLocalTime().ToString('HH:mm:ss zzz')
+                    if ($Config.DryRun) {
+                        Write-CumLog "DRYRUN would pace-nap $($nap.Minutes) min: $($nap.Why)"
+                        return @{ systemMessage = "[claude-nap DRY RUN] would take a $([math]::Round($nap.Minutes)) min pace nap: $($nap.Why)" }
+                    }
+                    if (-not (Read-CumPause)) {
+                        Set-CumPause $u $nap.Why $u.ResetsAtUnix 'pace' $resumeAt.ToUnixTimeSeconds()
+                        Write-CumLog "PACE NAP $($nap.Minutes) min until $until. $($nap.Why)"
+                        Send-CumNotification 'Pace nap' "$($nap.Why) Napping $([math]::Round($nap.Minutes)) min until $until." $Config
+                    }
+                    return & $deny (Get-CumStopInstructions $HookInput "$($nap.Why) Napping $([math]::Round($nap.Minutes)) min, until $until, to spread usage over the window.")
+                }
+            }
             # Near the limit, block new subagent fan-out: parallel agents can jump 90% -> 100% in seconds.
             if ($HookInput.tool_name -in $Config.HeavyTools -and $u.UsedPercent -ge $Config.HeavyToolsBlockPercent) {
                 $msg = "[claude-nap] 5-hour usage is $($u.UsedPercent)% (>= $($Config.HeavyToolsBlockPercent)%): not spawning new subagents/workflows near the limit. Continue the work yourself in this conversation, in small steps."
@@ -516,7 +668,7 @@ function Get-CumGateDecision {
             }
             return $null
         }
-        $resetUnix = $u.ResetsAtUnix
+        $resetUnix = if ($kind -eq 'weekly') { $u.WeeklyResetsAtUnix } else { $u.ResetsAtUnix }
         if ($test) {
             $resetUnix = [datetimeoffset]::Now.AddSeconds([int]$test.FakeResetSeconds).ToUnixTimeSeconds()
             $why = "[NAP TEST] $why"
@@ -531,8 +683,8 @@ function Get-CumGateDecision {
             return @{ systemMessage = "[claude-nap DRY RUN] would pause now: $why Reset $when." }
         }
         if (-not (Read-CumPause)) {
-            Set-CumPause $u $why $resetUnix
-            Write-CumLog "PAUSE $why reset $when"
+            Set-CumPause $u $why $resetUnix $kind
+            Write-CumLog "PAUSE ($kind) $why reset $when"
             Send-CumNotification 'Claude usage threshold reached' "$why Paused until $when." $Config
         }
         return & $deny (Get-CumStopInstructions $HookInput "$why Expected reset $when.")
@@ -559,13 +711,22 @@ function Show-ClaudeUsage {
     param($Usage)
     $na = 'UNKNOWN'
     $color = switch ($Usage.Action) { 'CONTINUE' { 'Green' } 'STOP' { 'Red' } default { 'Yellow' } }
-    Write-Host "Claude Code 5-hour usage  [$($Usage.Status)]  action: $($Usage.Action)" -ForegroundColor $color
+    $reason = if ($Usage.StopReason) { " ($($Usage.StopReason))" } else { '' }
+    Write-Host "Claude Code 5-hour usage  [$($Usage.Status)]  action: $($Usage.Action)$reason" -ForegroundColor $color
     $rows = [ordered]@{
         'Used'          = if ($null -ne $Usage.UsedPercent) { "$($Usage.UsedPercent) %" } else { $na }
         'Remaining'     = if ($null -ne $Usage.RemainingPercent) { "$($Usage.RemainingPercent) %" } else { $na }
         'Resets at'     = if ($Usage.ResetsAtLocal) { $Usage.ResetsAtLocal.ToString('yyyy-MM-dd HH:mm:ss zzz') + ' (local)' } else { $na }
         'Time to reset' = Format-CumDuration $Usage.TimeToReset
         'Stop at'       = "$($Usage.ThresholdPercent) %"
+        'Pace'          = if ($Usage.Status -eq 'OK' -and $Usage.TimeToReset) {
+                              $cfg = Get-CumConfig
+                              $line = [math]::Min(300, [math]::Max(0, 300 - $Usage.TimeToReset.TotalMinutes)) * $cfg.PaceTargetPercent / 300
+                              $d = [math]::Round($Usage.UsedPercent - $line, 1)
+                              if ($d -ge 0) { "$d pts ahead of an even spend (nap from +$($cfg.PaceAheadPercent))" } else { "$(-$d) pts under an even spend" }
+                          } else { $na }
+        'Weekly used'   = if ($null -ne $Usage.WeeklyPercent) { "$($Usage.WeeklyPercent) % (stop at $($Usage.WeeklyStopPercent) %)" } else { $na }
+        'Weekly reset'  = if ($Usage.WeeklyResetsAtLocal) { $Usage.WeeklyResetsAtLocal.ToString('yyyy-MM-dd HH:mm:ss zzz') + ' (local)' } else { $na }
         'Server status' = if ($Usage.LimitStatus) { $Usage.LimitStatus } else { $na }
         'Data source'   = $Usage.Source
         'Checked at'    = if ($Usage.CheckedAt) { $Usage.CheckedAt.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss zzz') } else { $na }
@@ -578,7 +739,9 @@ function Show-ClaudeUsage {
 #endregion
 
 Export-ModuleMember -Function Get-CumConfig, Get-CumStateDir, Get-CumPath, Test-CumStopFile, Write-CumLog,
-    Send-CumNotification, ConvertFrom-CumProbeOutput, Resolve-CumUsage, Read-CumReading, Read-CumHistory,
-    Get-CumBurnRate, Get-CumPollInterval, Read-CumPause, Set-CumPause, Clear-CumPause, Read-CumNapTest, Clear-CumNapTest, Get-ClaudeUsage,
+    Send-CumNotification, Send-CumNtfy, ConvertFrom-CumProbeOutput, Resolve-CumUsage, Read-CumReading, Read-CumHistory,
+    ConvertFrom-CumHistoryLine, Get-CumBurnRate, Get-CumPollInterval, Read-CumPause, Set-CumPause, Clear-CumPause,
+    Get-CumPauseKind, Set-CumPaceNapEnded, Get-CumLastPaceNapEnd, Get-CumPaceNap,
+    Read-CumNapTest, Clear-CumNapTest, Get-ClaudeUsage,
     Get-CumGateUsage, Get-CumGateDecision, Test-CumExemptTool, Get-CumCheckpointPath, Format-CumDuration,
     Show-ClaudeUsage

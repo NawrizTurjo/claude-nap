@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.4.0 - 2026-11-22
+
+- **Pace naps.** When 5-hour usage is at least 15 points ahead of an even spend (95% over the
+  window) and the last 20 minutes burned faster than the rest of the window can sustain, the
+  gate pauses for 30–50 minutes (15 points ahead → 30 min, 23+ → 50 min), then resumes on its
+  own. Naps stay under an hour so the prompt cache is still warm, need 20 minutes of work in
+  between, and are skipped in the last hour before a reset. `PaceEnabled: false` turns them off.
+- **Weekly guard.** Reads the `seven_day` window from `rate_limit_event`; at `WeeklyStopPercent`
+  (default 85%) the gate pauses until the weekly reset. A missing or odd weekly window never
+  makes a reading `UNKNOWN`.
+- **ntfy notifications.** Set `NtfyTopic` in `config.local.json` to get pause, nap and resume
+  messages on your phone (`NtfyServer` defaults to https://ntfy.sh).
+- `Show-PaceStats.ps1`: weekly points spent per 5-hour point, per window, fast vs slow. Data
+  comes from the new append-only `state\usage-log.jsonl`.
+- `Check-ClaudeUsage.ps1` shows weekly usage, the weekly reset, and how far ahead of an even
+  spend you are; `-Json` includes `WeeklyPercent`, `WeeklyResetsAtLocal` and `StopReason`.
+- `Install.ps1` warns when Claude Code is older than 2.1.234: older CLIs send
+  `rate_limit_event` without `unifiedWindows`, so every reading was `UNKNOWN`.
+- Fix: the burn rate is measured back from the newest reading, so a reading taken exactly at
+  the window edge is no longer dropped.
+- Tests: 91 cases (27 usage check, 64 manager).
+
 ## 0.3.0 - 2026-10-20
 
 - Experimental **Linux and macOS** support: the same PowerShell 7 scripts, `setup.sh` one-liner,

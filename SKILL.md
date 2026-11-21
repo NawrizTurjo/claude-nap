@@ -1,15 +1,22 @@
 ---
 name: claude-nap
-description: Pause Claude Code work before the claude.ai 5-hour usage limit and resume the same task automatically after the reset. Use when a tool call is denied with a "[claude-nap]" message, when a background Wait-ClaudeReset.ps1 command finishes (its output starts with RESUME, STOPPED or GAVE UP), or when the user asks to check 5-hour usage, the reset time, or to install/test/uninstall the usage manager.
+description: Pause Claude Code work before the claude.ai 5-hour or weekly usage limit, take short pace naps when usage burns too fast, and resume the same task automatically. Use when a tool call is denied with a "[claude-nap]" message, when a background Wait-ClaudeReset.ps1 command finishes (its output starts with RESUME, STOPPED or GAVE UP), or when the user asks to check 5-hour or weekly usage, the reset time, pace statistics, or to install/test/uninstall the usage manager.
 ---
 
 # Claude Usage Manager
 
-A `PreToolUse` hook (the **gate**) checks the account's 5-hour usage before tool calls.
-When usage reaches the stop threshold (default 98%), or is climbing fast enough to cross
-it before the next check, the gate denies tool calls and tells you what to do. A background
-PowerShell process (the **waiter**) sleeps until the reset, confirms it with a fresh probe,
-and exits. Its exit wakes this session so you can resume.
+A `PreToolUse` hook (the **gate**) checks the account's 5-hour and weekly usage before tool
+calls. It pauses work in three cases and tells you what to do:
+
+- **5-hour stop:** usage reaches the stop threshold (default 98%), or is climbing fast enough
+  to cross it before the next check. Waits for the 5-hour reset.
+- **Weekly stop:** weekly usage reaches `WeeklyStopPercent` (default 85%). Waits for the weekly reset.
+- **Pace nap:** usage is far ahead of an even spend across the 5-hour window and still burning
+  fast. Naps 30–50 minutes (under an hour, so the prompt cache is still warm), then resumes.
+
+A background PowerShell process (the **waiter**) sleeps until the reset or the end of the
+nap, confirms with a fresh probe, and exits. Its exit wakes this session so you can resume.
+All three pauses use the same checkpoint-and-waiter procedure below.
 
 All scripts live in this skill's base directory (shown as `<skill-dir>` below).
 
@@ -21,6 +28,12 @@ pwsh -NoProfile -File "<skill-dir>\Check-ClaudeUsage.ps1"
 
 Report the printed numbers as they are. If the status is `UNKNOWN`, say so and list the
 reasons it printed. Never estimate a percentage or reset time yourself.
+
+Weekly cost per 5-hour window, fast vs slow windows (does pacing save weekly budget?):
+
+```powershell
+pwsh -NoProfile -File "<skill-dir>\Show-PaceStats.ps1"
+```
 
 ## When the gate denies a tool call
 

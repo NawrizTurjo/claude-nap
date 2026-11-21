@@ -23,6 +23,11 @@ if (-not (Get-Command claude -ErrorAction SilentlyContinue)) {
     $hint = if ($IsWindows) { 'irm https://claude.ai/install.ps1 | iex' } else { 'curl -fsSL https://claude.ai/install.sh | bash' }
     throw "claude CLI not found on PATH. Install it first: $hint"
 }
+# Older CLIs emit rate_limit_event without unifiedWindows, so every reading would be UNKNOWN.
+$cliVersion = "$(& claude --version 2>$null)" -replace '^\s*([\d.]+).*$', '$1'
+if (($cliVersion -as [version]) -and [version]$cliVersion -lt [version]'2.1.234') {
+    Write-Warning "Claude Code $cliVersion is too old: it reports no usage percentage, so the gate would only see UNKNOWN. Run 'claude update' (2.1.234 or newer)."
+}
 
 # settings.json: back up, drop any previous gate entry, add the current one.
 $json = if (Test-Path $settings) { Get-Content $settings -Raw | ConvertFrom-Json -AsHashtable } else { @{} }

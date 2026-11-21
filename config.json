@@ -23,5 +23,16 @@
   "RetrySeconds": [60, 120, 300],
   "PreNotifyMinutes": 5,
   "MaxWaitHours": 8,
-  "Notifications": true
+  "Notifications": true,
+  "WeeklyStopPercent": 85,
+  "PaceEnabled": true,
+  "PaceTargetPercent": 95,
+  "PaceAheadPercent": 15,
+  "PaceNapMinMinutes": 30,
+  "PaceNapMaxMinutes": 50,
+  "PaceMinWorkMinutes": 20,
+  "PaceMinMinutesToReset": 60,
+  "PaceRateWindowMinutes": 20,
+  "NtfyTopic": "",
+  "NtfyServer": "https://ntfy.sh"
 }

@@ -23,10 +23,14 @@ function Reset-Env([hashtable]$ConfigOverrides = @{}) {
 }
 
 $script:fxCount = 0
-function Add-Probe($Utilization, [long]$ResetsAt, [string]$Status = 'allowed') {
+function Add-Probe($Utilization, [long]$ResetsAt, [string]$Status = 'allowed', $Weekly = $null, [long]$WeeklyResetsAt = 0) {
     $script:fxCount++
     $info = [ordered]@{ status = $Status; resetsAt = $ResetsAt; rateLimitType = 'five_hour'
         unifiedWindows = @{ five_hour = @{ utilization = $Utilization; resetsAt = $ResetsAt } } }
+    if ($null -ne $Weekly) {
+        $wr = if ($WeeklyResetsAt) { $WeeklyResetsAt } else { [datetimeoffset]::Now.AddDays(3).ToUnixTimeSeconds() }
+        $info.unifiedWindows.seven_day = @{ utilization = $Weekly; resetsAt = $wr }
+    }
     @(
         '{"type":"system","subtype":"init","apiKeySource":"none"}'
         (@{ type = 'rate_limit_event'; rate_limit_info = $info } | ConvertTo-Json -Compress -Depth 5)
@@ -151,6 +155,104 @@ Reset-Env
 @{ Since = (Get-Date).ToString('o'); UsedPercent = 98; ResetsAtUnix = [datetimeoffset]::Now.AddMinutes(10).ToUnixTimeSeconds(); Reason = 'test' } | ConvertTo-Json | Set-Content "$tmp/state\pause.json"
 $out = pwsh -NoProfile -File "$root/Wait-ClaudeReset.ps1" -MaxWaitHours 0.0005 2>&1
 Check 'waiter: gives up after MaxWaitHours, exit 4' ($LASTEXITCODE -eq 4 -and ($out -join '') -match 'GAVE UP')
+
+# --- pacing: decision table ----------------------------------------------------
+Reset-Env
+$pc  = Get-CumConfig
+$n0  = [datetimeoffset]::Now
+function New-PaceUsage([double]$Used, [double]$MinToReset) {
+    [pscustomobject]@{ Status = 'OK'; Action = 'CONTINUE'; UsedPercent = $Used; ResetsAtLocal = $n0.AddMinutes($MinToReset) }
+}
+function New-PaceHistory([double]$From, [double]$To, [double]$Minutes = 20) {
+    @([pscustomobject]@{ T = $n0.AddMinutes(-$Minutes); Used = $From; Resets = 7 }, [pscustomobject]@{ T = $n0; Used = $To; Resets = 7 })
+}
+$nap = Get-CumPaceNap (New-PaceUsage 50 255) (New-PaceHistory 28 50) $pc -Now $n0
+Check 'pace: 50% at 45 min, 1.1%/min -> 50 min nap (max)' ($nap -and $nap.Minutes -eq 50) "$($nap.Minutes)"
+$nap = Get-CumPaceNap (New-PaceUsage 35 255) (New-PaceHistory 20 35) $pc -Now $n0
+Check 'pace: 35% at 45 min, 0.75%/min -> ~42 min nap' ($nap -and [math]::Abs($nap.Minutes - 41.84) -lt 0.1) "$($nap.Minutes)"
+$nap = Get-CumPaceNap (New-PaceUsage 30 240) (New-PaceHistory 20 30) $pc -Now $n0
+Check 'pace: 30% at 60 min (11 pts ahead) -> no nap' ($null -eq $nap) "$($nap.Minutes)"
+$nap = Get-CumPaceNap (New-PaceUsage 50 255) (New-PaceHistory 50 50) $pc -Now $n0
+Check 'pace: far ahead but idle (no burn) -> no nap' ($null -eq $nap)
+$nap = Get-CumPaceNap (New-PaceUsage 40 240) (New-PaceHistory 38 40) $pc -Now $n0
+Check 'pace: 21 pts ahead but burning below sustainable -> no nap' ($null -eq $nap) "$($nap.Minutes)"
+$nap = Get-CumPaceNap (New-PaceUsage 90 50) (New-PaceHistory 60 90) $pc -Now $n0
+Check 'pace: < 60 min to reset -> no nap (reset is near)' ($null -eq $nap)
+$nap = Get-CumPaceNap (New-PaceUsage 50 255) (New-PaceHistory 28 50) $pc -Now $n0 -LastNapEnd $n0.AddMinutes(-5)
+Check 'pace: 5 min after last nap -> no nap (min work time)' ($null -eq $nap)
+$nap = Get-CumPaceNap (New-PaceUsage 50 255) (New-PaceHistory 28 50) $pc -Now $n0 -LastNapEnd $n0.AddMinutes(-25)
+Check 'pace: 25 min after last nap -> nap allowed again' ($null -ne $nap)
+$pcOff = $pc.PSObject.Copy(); $pcOff.PaceEnabled = $false
+Check 'pace: PaceEnabled false -> no nap' ($null -eq (Get-CumPaceNap (New-PaceUsage 50 255) (New-PaceHistory 28 50) $pcOff -Now $n0))
+$nap = Get-CumPaceNap (New-PaceUsage 22 280) (New-PaceHistory 10 22) $pc -Now $n0
+Check 'pace: 22% at 20 min (15.7 ahead) -> 30 min nap (min clamp)' ($nap -and $nap.Minutes -eq 30) "$($nap.Minutes)"
+
+# --- pacing: gate ----------------------------------------------------------------
+$win = [datetimeoffset]::Now.AddMinutes(255).ToUnixTimeSeconds()
+function Seed-History([double]$Used, [double]$MinutesAgo, [long]$Resets) {
+    @{ t = [datetimeoffset]::Now.AddMinutes(-$MinutesAgo).ToString('o'); used = $Used; resets = $Resets } | ConvertTo-Json -Compress | Set-Content "$tmp/state\history.jsonl"
+}
+Reset-Env; Seed-History 28 19 $win; Add-Probe 0.50 $win
+$d = Hook; $p = Read-CumPause
+$napLen = if ($p) { ([long]$p.ResumeAtUnix - [datetimeoffset]::Now.ToUnixTimeSeconds()) / 60 } else { 0 }
+Check 'gate pace: fast burn -> deny with Pace nap + waiter' ((DecisionOf $d) -eq 'deny' -and $d.hookSpecificOutput.permissionDecisionReason -match 'Pace nap' -and $d.hookSpecificOutput.permissionDecisionReason -match 'Wait-ClaudeReset') (DecisionOf $d)
+Check 'gate pace: pause.json Kind=pace, ~50 min' ($p.Kind -eq 'pace' -and $napLen -gt 49 -and $napLen -le 50.1) ("{0} {1:n1}" -f $p.Kind, $napLen)
+$d = Hook 'Read' @{ file_path = 'C:\x.txt' }
+Check 'gate pace: during nap -> deny "in progress"' ((DecisionOf $d) -eq 'deny' -and $d.hookSpecificOutput.permissionDecisionReason -match 'Pace nap in progress') (DecisionOf $d)
+$ck = Get-CumCheckpointPath 'sess-1'
+Check 'gate pace: checkpoint write still allowed' ((DecisionOf (Hook 'Write' @{ file_path = $ck; content = 'x' })) -eq 'allow')
+
+Reset-Env; Seed-History 28 19 $win; Add-Probe 0.50 $win
+Set-CumPause ([pscustomobject]@{ UsedPercent = 50 }) 'test' $win 'pace' ([datetimeoffset]::Now.AddSeconds(-5).ToUnixTimeSeconds())
+$d = Hook
+Check 'gate pace: nap time passed -> pause cleared, allow (waiter died)' ((DecisionOf $d) -eq 'allow' -and $null -eq (Read-CumPause) -and $null -ne (Get-CumLastPaceNapEnd)) (DecisionOf $d)
+
+Reset-Env @{ DryRun = $true }; Seed-History 28 19 $win; Add-Probe 0.50 $win
+$d = Hook
+Check 'gate pace dry-run: message only, no pause' ((DecisionOf $d) -eq 'message' -and $d.systemMessage -match 'pace nap' -and $null -eq (Read-CumPause)) (DecisionOf $d)
+
+Reset-Env @{ PaceEnabled = $false }; Seed-History 28 19 $win; Add-Probe 0.50 $win
+Check 'gate pace: PaceEnabled false -> allow' ((DecisionOf (Hook)) -eq 'allow')
+
+# --- weekly guard: gate ------------------------------------------------------------
+$wkReset = [datetimeoffset]::Now.AddDays(2).ToUnixTimeSeconds()
+Reset-Env; Add-Probe 0.30 $soon 'allowed' 0.86 $wkReset
+$d = Hook; $p = Read-CumPause
+Check 'gate weekly: 86% weekly -> deny' ((DecisionOf $d) -eq 'deny' -and $d.hookSpecificOutput.permissionDecisionReason -match 'Weekly usage is 86') (DecisionOf $d)
+Check 'gate weekly: pause Kind=weekly until weekly reset' ($p.Kind -eq 'weekly' -and [long]$p.ResetsAtUnix -eq $wkReset) "$($p.Kind) $($p.ResetsAtUnix)"
+$d = Hook 'Read' @{ file_path = 'C:\x.txt' }
+Check 'gate weekly: later calls denied with weekly message' ($d.hookSpecificOutput.permissionDecisionReason -match 'Weekly usage limit guard') (DecisionOf $d)
+Reset-Env; Add-Probe 0.30 $soon 'allowed' 0.84 $wkReset
+Check 'gate weekly: 84% weekly -> allow' ((DecisionOf (Hook)) -eq 'allow')
+
+# --- pacing: waiter (real time, ~10 s) ---------------------------------------------
+Reset-Env @{ ResetGraceSeconds = 1; RetrySeconds = @(2) }
+$t0 = [datetimeoffset]::Now
+Set-CumPause ([pscustomobject]@{ UsedPercent = 50 }) 'test' $win 'pace' $t0.AddSeconds(3).ToUnixTimeSeconds()
+Add-Probe 0.52 $win
+$out = pwsh -NoProfile -File "$root/Wait-ClaudeReset.ps1" -Checkpoint 'C:\ck.md' 2>&1
+$code = $LASTEXITCODE; $text = $out -join "`n"
+Check 'waiter pace: RESUME at nap end, exit 0' ($code -eq 0 -and $text -match 'RESUME: pace nap over' -and $text -match 'C:\\ck\.md') "exit=$code"
+Check 'waiter pace: not before the nap ended' ([datetimeoffset]::Now.ToUnixTimeSeconds() -ge $t0.AddSeconds(3).ToUnixTimeSeconds()) ("{0:n1}s" -f ([datetimeoffset]::Now - $t0).TotalSeconds)
+Check 'waiter pace: pause cleared, nap end recorded' ($null -eq (Read-CumPause) -and $null -ne (Get-CumLastPaceNapEnd))
+
+Reset-Env @{ ResetGraceSeconds = 1; RetrySeconds = @(2) }
+$t0 = [datetimeoffset]::Now
+Set-CumPause ([pscustomobject]@{ UsedPercent = 80 }) 'test' $win 'pace' $t0.AddSeconds(2).ToUnixTimeSeconds()
+Add-Probe 0.99 $t0.AddSeconds(5).ToUnixTimeSeconds() 'rejected'      # hit the limit during the nap
+Add-Probe 0.01 $t0.AddHours(5).ToUnixTimeSeconds()                    # fresh window after the reset
+$out = pwsh -NoProfile -File "$root/Wait-ClaudeReset.ps1" -Checkpoint 'C:\ck.md' 2>&1
+$code = $LASTEXITCODE; $text = $out -join "`n"
+Check 'waiter pace: limit hit during nap -> waits for reset' ($text -match 'Pace nap over, but the five_hour limit' -and $text -match 'RESUME: reset confirmed') "exit=$code"
+Check 'waiter pace: resumed only after the reset' ($code -eq 0 -and ([datetimeoffset]::Now - $t0).TotalSeconds -ge 5) ("{0:n1}s" -f ([datetimeoffset]::Now - $t0).TotalSeconds)
+
+Reset-Env @{ ResetGraceSeconds = 1; RetrySeconds = @(2) }
+$t0 = [datetimeoffset]::Now
+Set-CumPause ([pscustomobject]@{ UsedPercent = 30 }) 'test' $t0.AddSeconds(3).ToUnixTimeSeconds() 'weekly'
+Add-Probe 0.05 $t0.AddHours(4).ToUnixTimeSeconds() 'allowed' 0.02 $t0.AddDays(7).ToUnixTimeSeconds()
+$out = pwsh -NoProfile -File "$root/Wait-ClaudeReset.ps1" -Checkpoint 'C:\ck.md' 2>&1
+$code = $LASTEXITCODE; $text = $out -join "`n"
+Check 'waiter weekly: waits for weekly reset, then RESUME' ($code -eq 0 -and $text -match 'the weekly reset' -and $text -match 'RESUME: reset confirmed') "exit=$code"
 
 # --- cleanup and report --------------------------------------------------------
 Remove-Item Env:CUM_STATE_DIR, Env:CUM_FIXTURE_DIR, Env:CUM_CONFIG, Env:CUM_NO_TOAST -ErrorAction SilentlyContinue

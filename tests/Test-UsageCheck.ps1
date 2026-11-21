@@ -9,11 +9,15 @@ $config.MaxDataAgeSeconds    = 180
 $fixtures = Join-Path ([IO.Path]::GetTempPath()) "cum-fixtures-$PID"
 New-Item -ItemType Directory -Force $fixtures | Out-Null
 
-function New-Fixture([string]$Name, $Utilization, $ResetsAt, [string]$Status = 'allowed', [string]$ApiKeySource = 'none', [switch]$NoEvent, [switch]$NoWindow) {
+function New-Fixture([string]$Name, $Utilization, $ResetsAt, [string]$Status = 'allowed', [string]$ApiKeySource = 'none', [switch]$NoEvent, [switch]$NoWindow, $Weekly, $WeeklyResetsAt) {
     $lines = @(@{ type = 'system'; subtype = 'init'; apiKeySource = $ApiKeySource } | ConvertTo-Json -Compress)
     if (-not $NoEvent) {
         $info = [ordered]@{ status = $Status; resetsAt = $ResetsAt; rateLimitType = 'five_hour'; overageStatus = 'rejected' }
         if (-not $NoWindow) { $info.unifiedWindows = @{ five_hour = @{ utilization = $Utilization; resetsAt = $ResetsAt } } }
+        if ($PSBoundParameters.ContainsKey('Weekly')) {
+            $wr = if ($PSBoundParameters.ContainsKey('WeeklyResetsAt')) { $WeeklyResetsAt } else { $now.AddDays(3).ToUnixTimeSeconds() }
+            $info.unifiedWindows.seven_day = @{ utilization = $Weekly; resetsAt = $wr }
+        }
         $lines += @{ type = 'rate_limit_event'; rate_limit_info = $info } | ConvertTo-Json -Compress -Depth 5
     }
     $lines += '{"type":"result","subtype":"success"}'
@@ -61,6 +65,27 @@ Test-Case 'after reset: fresh window at 2%'    (New-Fixture post 0.02 $now.AddHo
 $config.StopThresholdPercent = 90
 Test-Case 'threshold 90: 92% -> stop'  (New-Fixture u92 0.92 $inTwoHours)              OK STOP
 $config.StopThresholdPercent = 98
+
+# Weekly window (seven_day): parsed when present, advisory when missing or odd.
+function Test-Weekly([string]$Name, [string]$Fixture, [string]$ExpectAction, $ExpectWeekly, $ExpectReason) {
+    $u = Get-ClaudeUsage -FixturePath $Fixture -Now $now -FixtureProbedAt $now -Config $config
+    $ok = $u.Status -eq 'OK' -and $u.Action -eq $ExpectAction -and $u.WeeklyPercent -eq $ExpectWeekly -and $u.StopReason -eq $ExpectReason
+    $results.Add([pscustomobject]@{
+        Result = if ($ok) { 'PASS' } else { 'FAIL' }; Case = $Name
+        Got = "$($u.Status)/$($u.Action) weekly=$($u.WeeklyPercent) reason=$($u.StopReason)"; Why = ($u.Problems -join '; ')
+    })
+}
+$config.WeeklyStopPercent = 85
+Test-Weekly 'weekly 19% parsed, continue'       (New-Fixture wk19 0.04 $inTwoHours -Weekly 0.19)      CONTINUE 19 $null
+Test-Weekly 'weekly 85% -> stop (weekly)'       (New-Fixture wk85 0.30 $inTwoHours -Weekly 0.85)      STOP 85 'weekly'
+Test-Weekly 'weekly 84.9% -> continue'          (New-Fixture wk849 0.30 $inTwoHours -Weekly 0.849)    CONTINUE 84.9 $null
+Test-Weekly '5h 98% + weekly 90% -> 5h reason'  (New-Fixture wkb 0.98 $inTwoHours -Weekly 0.90)       STOP 90 'five_hour'
+Test-Weekly 'no seven_day -> weekly null, ok'   (New-Fixture wkn 0.50 $inTwoHours)                    CONTINUE $null $null
+Test-Weekly 'weekly as text -> ignored'         (New-Fixture wkt 0.50 $inTwoHours -Weekly '0.9')      CONTINUE $null $null
+Test-Weekly 'weekly reset passed -> ignored'    (New-Fixture wkp 0.50 $inTwoHours -Weekly 0.95 -WeeklyResetsAt $now.AddMinutes(-5).ToUnixTimeSeconds()) CONTINUE $null $null
+$config.WeeklyStopPercent = 0
+Test-Weekly 'WeeklyStopPercent 0 disables guard' (New-Fixture wk0 0.30 $inTwoHours -Weekly 0.99)      CONTINUE 99 $null
+$config.WeeklyStopPercent = 85
 
 # Safety: an API key in the environment must block the live probe before claude runs.
 $saved = $env:ANTHROPIC_API_KEY
