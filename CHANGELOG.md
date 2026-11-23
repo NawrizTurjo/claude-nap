@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.1 - 2026-11-23
+
+- Default `WeeklyStopPercent` raised from 85 to 99 so the weekly allowance is used instead of wasted.
+
 ## 0.4.0 - 2026-11-22
 
 - **Pace naps.** When 5-hour usage is at least 15 points ahead of an even spend (95% over the

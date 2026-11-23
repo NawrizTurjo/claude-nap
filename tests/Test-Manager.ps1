@@ -216,7 +216,7 @@ Check 'gate pace: PaceEnabled false -> allow' ((DecisionOf (Hook)) -eq 'allow')
 
 # --- weekly guard: gate ------------------------------------------------------------
 $wkReset = [datetimeoffset]::Now.AddDays(2).ToUnixTimeSeconds()
-Reset-Env; Add-Probe 0.30 $soon 'allowed' 0.86 $wkReset
+Reset-Env @{ WeeklyStopPercent = 85 }; Add-Probe 0.30 $soon 'allowed' 0.86 $wkReset
 $d = Hook; $p = Read-CumPause
 Check 'gate weekly: 86% weekly -> deny' ((DecisionOf $d) -eq 'deny' -and $d.hookSpecificOutput.permissionDecisionReason -match 'Weekly usage is 86') (DecisionOf $d)
 Check 'gate weekly: pause Kind=weekly until weekly reset' ($p.Kind -eq 'weekly' -and [long]$p.ResetsAtUnix -eq $wkReset) "$($p.Kind) $($p.ResetsAtUnix)"

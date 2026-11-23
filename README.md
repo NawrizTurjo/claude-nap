@@ -38,7 +38,7 @@ same task automatically after the reset, with no manual check-ins.
 - **Pace naps:** when you burn through the 5-hour window much faster than an even spend, it
   pauses for 30–50 minutes (under an hour, so the prompt cache survives) and resumes on its own.
   See [Pacing and the weekly limit](#pacing-and-the-weekly-limit).
-- **Weekly guard:** pauses at 85% of the weekly limit (configurable) until the weekly reset.
+- **Weekly guard:** pauses at 99% of the weekly limit (configurable) until the weekly reset.
 - Optional **ntfy** phone notifications for every pause, nap and resume.
 - After the reset, a background waiter **confirms the reset with fresh data** before it wakes
   the session. A timer alone is never trusted.
@@ -290,7 +290,7 @@ git-ignored and takes precedence, for example `{ "StopThresholdPercent": 95 }`.
 | `PreNotifyMinutes` | `5` | Notification this long before the expected reset. |
 | `MaxWaitHours` | `8` | The waiter gives up after this long. |
 | `Notifications` | `true` | Windows toast notifications. |
-| `WeeklyStopPercent` | `85` | Pause until the weekly reset at this weekly usage. `0` turns the weekly guard off. |
+| `WeeklyStopPercent` | `99` | Pause until the weekly reset at this weekly usage. `0` turns the weekly guard off. |
 | `PaceEnabled` | `true` | Take pace naps (see below). |
 | `PaceTargetPercent` | `95` | The even-spend line: this much usage spread evenly over 5 hours. |
 | `PaceAheadPercent` | `15` | Nap when usage is this many points above the line (and still burning fast). |

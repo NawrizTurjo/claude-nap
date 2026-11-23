@@ -10,7 +10,7 @@ calls. It pauses work in three cases and tells you what to do:
 
 - **5-hour stop:** usage reaches the stop threshold (default 98%), or is climbing fast enough
   to cross it before the next check. Waits for the 5-hour reset.
-- **Weekly stop:** weekly usage reaches `WeeklyStopPercent` (default 85%). Waits for the weekly reset.
+- **Weekly stop:** weekly usage reaches `WeeklyStopPercent` (default 99%). Waits for the weekly reset.
 - **Pace nap:** usage is far ahead of an even spend across the 5-hour window and still burning
   fast. Naps 30–50 minutes (under an hour, so the prompt cache is still warm), then resumes.
 

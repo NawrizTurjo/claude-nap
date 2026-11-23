@@ -24,7 +24,7 @@
   "PreNotifyMinutes": 5,
   "MaxWaitHours": 8,
   "Notifications": true,
-  "WeeklyStopPercent": 85,
+  "WeeklyStopPercent": 99,
   "PaceEnabled": true,
   "PaceTargetPercent": 95,
   "PaceAheadPercent": 15,
