@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.2 - 2026-12-28
+
+- Fix: a 5-hour or weekly pause whose waiter died (app closed, PC off) no longer blocks every
+  session forever. Once the reset time has passed, the gate drops it and checks usage again.
+- Fix: with PowerShell from the Microsoft Store, `Install.ps1` now writes the stable `pwsh.exe`
+  alias into the hook. The versioned path disappeared on update and silently disabled the gate.
+- Fix: the pace nap message no longer rounds the sustainable rate to a whole number.
+- Tests: 96 cases (27 usage check, 69 manager).
+
 ## 0.4.1 - 2026-11-23
 
 - Default `WeeklyStopPercent` raised from 85 to 99 so the weekly allowance is used instead of wasted.
