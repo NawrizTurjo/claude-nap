@@ -458,7 +458,7 @@ function Get-CumPaceNap {
         Minutes       = [math]::Round($minutes, 2)
         AheadPoints   = [math]::Round($ahead, 1)
         RatePerMinute = [math]::Round($rate, 2)
-        Why           = "Pace nap: 5-hour usage is $($Usage.UsedPercent)%, $([math]::Round($ahead, 1)) points ahead of an even spend, burning $([math]::Round($rate, 2))%/min (sustainable $([math]::Round([math]::Max(0, $sustain), 2))%/min)."
+        Why           = "Pace nap: 5-hour usage is $($Usage.UsedPercent)%, $([math]::Round($ahead, 1)) points ahead of an even spend, burning $([math]::Round($rate, 2))%/min (sustainable $([math]::Round([math]::Max(0.0, $sustain), 2))%/min)."
     }
 }
 
@@ -617,6 +617,11 @@ function Get-CumGateDecision {
             Clear-CumPause
             Set-CumPaceNapEnded
             Write-CumLog 'PACE nap over (cleared by gate)'
+        } elseif ($kind -ne 'pace' -and -not $test -and [datetimeoffset]::Now.ToUnixTimeSeconds() -ge [long]$pause.ResetsAtUnix + $Config.ResetGraceSeconds) {
+            # The reset has passed but nobody cleared the pause (waiter died or gave up). Drop it and
+            # judge by the usage check below, which pauses again if usage is still over a limit.
+            Clear-CumPause
+            Write-CumLog "PAUSE ($kind) expired, reset time passed (cleared by gate)"
         } else {
             $fmt = { param($unix) [datetimeoffset]::FromUnixTimeSeconds([long]$unix).ToLocalTime().ToString('HH:mm:ss zzz') }
             $msg = switch ($kind) {

@@ -15,6 +15,11 @@ $ErrorActionPreference = 'Stop'
 $root     = $PSScriptRoot
 $gate     = Join-Path $root 'hooks' 'UsageGate.ps1'
 $pwsh     = (Get-Process -Id $PID).Path
+# A Store install lives in a versioned folder that vanishes on update; use its stable alias instead.
+if ($IsWindows -and $pwsh -like '*\WindowsApps\Microsoft.PowerShell_*') {
+    $alias = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\pwsh.exe'
+    if (Test-Path $alias) { $pwsh = $alias }
+}
 $claudeDir = Join-Path $HOME '.claude'
 $settings = Join-Path $claudeDir 'settings.json'
 $skillLink = Join-Path $claudeDir 'skills' 'claude-nap'

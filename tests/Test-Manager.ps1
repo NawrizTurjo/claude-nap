@@ -216,6 +216,21 @@ Check 'gate pace: PaceEnabled false -> allow' ((DecisionOf (Hook)) -eq 'allow')
 
 # --- weekly guard: gate ------------------------------------------------------------
 $wkReset = [datetimeoffset]::Now.AddDays(2).ToUnixTimeSeconds()
+# --- default limits (98 / 99) and expired pauses ---------------------------------
+Reset-Env; Add-Probe 0.97 $soon 'allowed' 0.98
+Check 'gate defaults: 97% / weekly 98% -> allow' ((DecisionOf (Hook)) -eq 'allow')
+Reset-Env; Add-Probe 0.30 $soon 'allowed' 0.99
+Check 'gate defaults: weekly 99% -> deny' ((DecisionOf (Hook)) -eq 'deny' -and (Read-CumPause).Kind -eq 'weekly')
+$old = [datetimeoffset]::Now.AddDays(-2).ToUnixTimeSeconds()
+foreach ($k in 'weekly', 'reset') {
+    Reset-Env; Add-Probe 0.10 $soon 'allowed' 0.20
+    Set-CumPause ([pscustomobject]@{ UsedPercent = 27; ResetsAtUnix = $old }) 'x' $old $k
+    Check "gate: expired $k pause -> cleared, allow" ((DecisionOf (Hook)) -eq 'allow' -and $null -eq (Read-CumPause))
+}
+Reset-Env; Add-Probe 0.99 $soon
+Set-CumPause ([pscustomobject]@{ UsedPercent = 98; ResetsAtUnix = $old }) 'x' $old 'reset'
+Check 'gate: expired pause but still over limit -> paused again' ((DecisionOf (Hook)) -eq 'deny' -and [long](Read-CumPause).ResetsAtUnix -eq $soon)
+
 Reset-Env @{ WeeklyStopPercent = 85 }; Add-Probe 0.30 $soon 'allowed' 0.86 $wkReset
 $d = Hook; $p = Read-CumPause
 Check 'gate weekly: 86% weekly -> deny' ((DecisionOf $d) -eq 'deny' -and $d.hookSpecificOutput.permissionDecisionReason -match 'Weekly usage is 86') (DecisionOf $d)
